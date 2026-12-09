@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Optional
 
 from .. import constants as C
+from . import webstore
 
 # 允许测试覆盖（避免测试污染真实设置文件）
 SETTINGS_FILE: Optional[Path] = None
@@ -46,6 +47,21 @@ def path() -> Path:
 
 
 def _load() -> dict:
+    """读整份设置；读不出来当空 dict（所有偏好回默认）。
+
+    浏览器版走 localStorage：wasm 里没有能留住的磁盘，写文件等于写内存，
+    刷新即丢（见 webstore 开头）。不分支的话，网页版玩家每次重开都会发现
+    自己关掉的音效又响了、辅助模式又关了、引导又从头教一遍。
+    """
+    if webstore.available():
+        raw = webstore.get(webstore.SETTINGS_KEY)
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return {}
+        return data if isinstance(data, dict) else {}
     try:
         with open(path(), "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -105,6 +121,13 @@ def save(muted: bool = None, *, assist: bool = None,
     if taught is not None:
         # 排序写盘：文件 diff 里能看出"多说了哪一句"，而不是整行重排
         data["taught"] = sorted({str(k) for k in taught})
+    if webstore.available():
+        try:
+            payload = json.dumps(data)
+        except (TypeError, ValueError):
+            return
+        webstore.set(webstore.SETTINGS_KEY, payload)
+        return
     try:
         with open(path(), "w", encoding="utf-8") as f:
             json.dump(data, f)

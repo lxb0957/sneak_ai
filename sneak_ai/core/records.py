@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Optional
 
 from .. import constants as C
+from . import webstore
 
 # 时间戳格式与写入点共用同一个常量：写的是 "%Y-%m-%d %H:%M"，
 # 读的时候也按这个形状校验，两边各写一份字符串迟早会不一致。
@@ -184,6 +185,15 @@ def level_best(best: dict, idx: int) -> dict:
 
 
 def _write(data: dict) -> bool:
+    if webstore.available():
+        # 浏览器版：没有能留住的磁盘，只能落 localStorage。
+        # 序列化成和文件版同一份 JSON，两种载体里的内容因此永远同构 ——
+        # 以后要排查"网页版纪录和 exe 版对不上"，看一眼字符串就知道。
+        try:
+            payload = json.dumps(data, ensure_ascii=False, indent=2)
+        except (TypeError, ValueError):
+            return False
+        return webstore.set(webstore.RECORDS_KEY, payload)
     try:
         with open(path(), "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
@@ -192,13 +202,36 @@ def _write(data: dict) -> bool:
     return True
 
 
-def load() -> dict:
-    """读最佳记录。任何格式问题都当"没有记录"，绝不让坏存档挡住游戏。"""
+def _read_raw() -> dict:
+    """读出存档的原始对象；读不出来一律空 dict。
+
+    浏览器版和桌面版在这里分岔。wasm 下 `path()` 指向的是 Emscripten 的
+    内存文件系统：写得进去，刷新即丢（见 webstore 开头那段）。所以浏览器
+    走 localStorage，桌面版仍然读文件。
+
+    两种载体都只保证"返回 dict 或空 dict"，格式清洗全部留给 load() ——
+    这样"坏数据怎么办"只有一处答案。
+    """
+    if webstore.available():
+        raw = webstore.get(webstore.RECORDS_KEY)
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return {}
+        return data if isinstance(data, dict) else {}
     try:
         with open(path(), "r", encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError):
         return {}
+    return data if isinstance(data, dict) else {}
+
+
+def load() -> dict:
+    """读最佳记录。任何格式问题都当"没有记录"，绝不让坏存档挡住游戏。"""
+    data = _read_raw()
     if not isinstance(data, dict):
         return {}
     # 字段类型也一并规整：HUD 会拿这些值做格式化，
