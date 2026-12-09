@@ -21,6 +21,38 @@ from .ui import TextCache, draw_bar, draw_panel, render
 # 而不是维护两套版式。
 END_DESIGN = (1280, 960)
 END_FALLBACK_H = 700        # 低于这个高度才走缩放（1024x768 仍用原生版式）
+END_CARD_W = 620            # 结算卡片的宽度：够放下最长的一行失败原因折成两行
+
+# 底栏：4 块等宽、等间隙、铺满左右边距。
+# 之前四块的 x 是手写的 12 / 252 / 412 / 596，宽度 232 / 156 / 176 / 150 ——
+# 于是间隙是 8 / 4 / 8 三种，右缘停在 746，1280 宽的屏幕上右边空出 534px。
+# 单看每块都"没错"，排在一起就是一条歪的、断在三分之二处的横带。
+BAR_SLOTS = 4
+BAR_GAP = 8
+BAR_MARGIN = 12
+BAR_H = 50
+
+
+def _row_y(surf) -> int:
+    """把一段文字竖直居中到底栏的单行中线上。
+
+    底栏四块里三块是单行的（弹药/投石/无护盾），文字的落点原本各写各的
+    （H-42、H-46、H-46），结果"弹药"比子弹低 6 像素、比另外两块低 4 像素。
+    逐块看没错，并排读就是"这几块没对齐"。从中线算，改字号也不会再跑。
+
+    注意这里必须**在调用时**读 C.WINDOW_H：写成模块级常量的话，窗口尺寸
+    一变（审计会依次切 1280x960 / 1024x768 / …）它仍然是导入时的那个值，
+    底栏会整块掉到屏幕外。
+    """
+    return C.WINDOW_H - 37 - surf.get_height() // 2
+
+
+def bar_slot(i: int) -> pygame.Rect:
+    """底栏第 i 块的矩形（i = 0..3）。宽度按窗口算，不写死。"""
+    total = C.WINDOW_W - BAR_MARGIN * 2 - BAR_GAP * (BAR_SLOTS - 1)
+    w = total // BAR_SLOTS
+    x = BAR_MARGIN + i * (w + BAR_GAP)
+    return pygame.Rect(x, C.WINDOW_H - BAR_H - 12, w, BAR_H)
 
 
 class HUD:
@@ -39,6 +71,10 @@ class HUD:
         self._rv_rect = None
         self._rv_placed: list = []
         self._review_canvas = None
+        # 结算页版式缓存（签名 + 块清单 + 卡片高度），见 _end_layout
+        self._end_sig = None
+        self._end_blocks: list = []
+        self._end_card_h = 0
 
     def show_tip(self, text: str, life: float = 4.0) -> None:
         """引导提示：一次只显示一条，新的直接顶掉旧的。"""
@@ -108,17 +144,12 @@ class HUD:
             extra = f"尸体已暴露 {world.bodies_found} 次"
             screen.blit(self.tc.get("body", extra, 16, (255, 122, 110)), (26, 104))
 
-        # 报警状态角标（带倒计时：让玩家知道封锁还剩多久，能决定"等"还是"冲"）
-        if world.alert:
-            left = world.alert_left
-            text = f"全图警觉 {left:.0f}s"
-            color = (255, 120, 100) if left > 5 else (255, 190, 90)
-            tag = self.tc.get("alert_tag", text, 16, color, bold=True)
-            # 贴在面板右缘内侧、与目标行同高：原来放在 (right-14, 24) 会和
-            # 顶部操作提示打架（两者都在第一行高度上抢同一片像素）
-            x = box.right - tag.get_width() - 14
-            y = 22 if x > 26 + 200 else 46      # 目标行太长时让到第二行
-            screen.blit(tag, (x, y))
+        # 报警倒计时**不在这块面板里**：它原来是右对齐到面板内缘、y 在 22 和 46
+        # 之间二选一，而 46 那一档正好压在 y=52 的"用时/被发现"行上 ——
+        # 实测两块文字在 x=223~226、y=52~68 叠了 3x16 像素，读起来是
+        # "被发现 0 次全图警觉 19s"。现在挪到屏幕顶部中央，接在警报横幅
+        # 淡出之后（见 _draw_center_notice），语义上也更顺：横幅是"发生了"，
+        # 胶囊是"还在持续"。
 
     def _draw_power(self, screen, world) -> None:
         """总闸状态条：只在有闸的关卡出现（前三关一行都不多画）。
@@ -186,7 +217,7 @@ class HUD:
         screen.blit(self.tc.get("seeing", note, 13, ncol), (26, 172))
 
     def _draw_stamina(self, screen, player) -> None:
-        box = pygame.Rect(12, C.WINDOW_H - 62, 232, 50)
+        box = bar_slot(0)
         draw_panel(screen, box, alpha=170)
         ratio = player.stamina / C.STAMINA_MAX
         if ratio > 0.5:
@@ -196,25 +227,22 @@ class HUD:
         else:
             color = C.COL_DANGER
         label = self.tc.get("stam_label", "体力", 16, C.COL_TEXT)
-        screen.blit(label, (26, C.WINDOW_H - 56))
-        # 进度条起点跟着标签宽度走，**但下限锁死在 76**：
-        # 中文"体力"两字宽 32，算出来是 68 —— 那样中文界面会整体左移 8px，
-        # 逐像素对拍立刻红。英文 "Stamina" 宽 58，才真的需要往右让。
-        bar_x = max(76, 26 + label.get_width() + 10)
-        bar_w = min(152, box.right - 16 - bar_x)
-        draw_bar(screen, pygame.Rect(bar_x, C.WINDOW_H - 53, bar_w, 12), ratio, color)
+        screen.blit(label, (box.x + 14, C.WINDOW_H - 56))
+        # 条从标签右缘一直拉到面板内缘：底栏是"一眼扫过去"的东西，
+        # 条越长越容易看出还剩多少。原来的固定 152px 在 1280 宽下只占了
+        # 面板的一半，右半边空着 —— 四块并排时那种空会连成一条缝。
+        bar_x = max(box.x + 64, box.x + 14 + label.get_width() + 10)
+        draw_bar(screen, pygame.Rect(bar_x, C.WINDOW_H - 53,
+                                     box.right - 14 - bar_x, 12), ratio, color)
         if player.sprinting:
-            # 13px + y-32：16px 标签占 H-56~H-34，13px 行高 18，
-            # H-32+18 = H-14，稳稳收在面板底边 H-12 之内。
-            # （之前写 H-28 时 932+18=950，溢出面板底 2px）
             screen.blit(self.tc.get("sprint", "冲刺中 · 噪音大", 13, C.COL_SUSPECT),
-                        (26, C.WINDOW_H - 32))
+                        (box.x + 14, C.WINDOW_H - 32))
         elif ratio < 0.05:
             screen.blit(self.tc.get("tired", "力竭 · 停下恢复", 13, C.COL_DANGER),
-                        (26, C.WINDOW_H - 32))
+                        (box.x + 14, C.WINDOW_H - 32))
 
     def _draw_ammo(self, screen, player) -> None:
-        """弹药：5 发画成 5 颗子弹。
+        """弹药：8 发画成 8 颗子弹。
 
         和石子用同一种"实体计数"而不是数字 —— 玩家在紧张时要的是
         "还剩两发"这个量，不是"2"这个符号。打空时整块面板变红。
@@ -222,18 +250,23 @@ class HUD:
         # 槽位数必须按**上限**画（AMMO_CAP），不是按初始携带量：
         # 沿途能补给到 8 发，面板还只画 5 格的话，玩家捡满了也看不出来。
         slots = max(C.WEAPON_AMMO, C.AMMO_CAP)
-        box = pygame.Rect(252, C.WINDOW_H - 62, 156, 50)
+        box = bar_slot(1)
         draw_panel(screen, box, alpha=170)
         left = player.ammo
         color = C.COL_TEXT if left > 0 else C.COL_DANGER
         label = self.tc.get(f"ammo_label_{left > 0}", "弹药" if left else "空仓",
                             17, color)
-        screen.blit(label, (266, C.WINDOW_H - 42))
-        # 同上：下限 320 保住中文版面，"EMPTY" 这种长标签才把子弹往右推。
-        first = max(320, 266 + label.get_width() + 8)
+        screen.blit(label, (box.x + 14, _row_y(label)))
+        # 子弹**右对齐**到面板内缘：四块底栏里，标签在左、读数在右，
+        # 这样不管标签是"弹药"还是 "EMPTY"，子弹的右边缘都停在同一条线上，
+        # 扫视时不会因为语言切换而左右跳。
         step = 11
-        if first + (slots - 1) * step + 8 > box.right - 8:
-            step = max(8, (box.right - 8 - first - 8) // max(1, slots - 1))
+        first = box.right - 14 - (slots - 1) * step - 5
+        if first < box.x + 14 + label.get_width() + 8:
+            # 窄窗口（800x600）里放不下就往左挤，别压住标签
+            step = max(7, (box.right - 14 - (box.x + 14 + label.get_width() + 8))
+                       // max(1, slots - 1))
+            first = box.right - 14 - (slots - 1) * step - 5
         for i in range(slots):
             cx = first + i * step
             cy = C.WINDOW_H - 37
@@ -253,21 +286,21 @@ class HUD:
         """
         # 同样按上限（STONE_CAP）画槽位，能补给到 5 颗就得看得见 5 格
         slots = max(C.STONE_COUNT, C.STONE_CAP)
-        box = pygame.Rect(412, C.WINDOW_H - 62, 176, 50)
+        box = bar_slot(2)
         draw_panel(screen, box, alpha=170)
         left = player.stones
         label = "投石" if left > 0 else "用尽"
         color = C.COL_TEXT if left > 0 else C.COL_DANGER
         label_surf = self.tc.get(f"stone_label_{left > 0}", label, 17, color)
-        screen.blit(label_surf, (426, C.WINDOW_H - 46))
-        # 圆点起点从 468 改到 482：满值 5 颗时第一个圆点左缘正好贴住"投石"
-        # 标签（468-6=462 = 标签右缘），中间至少留 12px 空隙。
-        # 英文 "Stones" 比"投石"宽 20 多像素，起点按标签宽度算，下限仍是 482；
-        # 放不下就把间距从 20 收到 18，不能让它顶出面板右沿（588）。
-        first = max(482, 426 + label_surf.get_width() + 8)
+        screen.blit(label_surf, (box.x + 14, _row_y(label_surf)))
+        # 圆点右对齐（理由同弹药）
         step = 20
-        if first + (slots - 1) * step + 6 > box.right - 8:
-            step = max(14, (box.right - 8 - first - 6) // max(1, slots - 1))
+        first = box.right - 14 - 6 - (slots - 1) * step
+        if first - 6 < box.x + 14 + label_surf.get_width() + 8:
+            step = max(13, (box.right - 14 - 6 - (box.x + 14
+                                                  + label_surf.get_width() + 8))
+                       // max(1, slots - 1))
+            first = box.right - 14 - 6 - (slots - 1) * step
         for i in range(slots):
             cx = first + i * step
             cy = C.WINDOW_H - 37
@@ -284,15 +317,15 @@ class HUD:
         它必须是玩家余光里一直在的状态，不能藏在菜单里。
         没拿到时画成暗的轮廓：让玩家知道"地图上有这个东西"，而不是完全没有概念。
         """
-        box = pygame.Rect(596, C.WINDOW_H - 62, 150, 50)
+        box = bar_slot(3)
         draw_panel(screen, box, alpha=170)
         held = getattr(player, "shield", 0) > 0
         color = C.COL_PICKUP_SHIELD if held else (96, 104, 116)
-        screen.blit(
-            self.tc.get(f"shield_label_{held}", "护盾" if held else "无护盾",
-                        17, color), (610, C.WINDOW_H - 46)
-        )
-        cx, cy = 706, C.WINDOW_H - 37
+        sh_lab = self.tc.get(f"shield_label_{held}",
+                             "护盾" if held else "无护盾", 17, color)
+        screen.blit(sh_lab, (box.x + 14, _row_y(sh_lab)))
+        # 六边形也右对齐，和子弹、圆点共用同一条右边界
+        cx, cy = box.right - 26, C.WINDOW_H - 37
         pts = []
         for i in range(6):
             a = math.pi / 6 + i * math.pi / 3
@@ -332,6 +365,23 @@ class HUD:
             screen.blit(txt, rect)
             return
 
+        # 横幅淡出之后，同一个位置换成倒计时胶囊：玩家要知道封锁还剩几秒
+        # 才能决定"等它过去"还是"趁现在冲"。它原来挤在左上角状态面板里，
+        # 和"用时/被发现"那一行叠字 —— 位置换了，信息一条没少。
+        if world.alert and world.alert_left > 0:
+            left = world.alert_left
+            color = (255, 120, 100) if left > 5 else (255, 190, 90)
+            txt = self.tc.get("alert_pill", f"全图警觉 {left:.0f}s", 20, color,
+                              bold=True)
+            rect = txt.get_rect(center=(C.WINDOW_W // 2, 86))
+            plate = rect.inflate(38, 14)
+            bg = pygame.Surface(plate.size, pygame.SRCALPHA)
+            bg.fill((14, 12, 14, 205))
+            pygame.draw.rect(bg, (*color, 190), bg.get_rect(), width=1,
+                             border_radius=plate.h // 2)
+            screen.blit(bg, plate.topleft)
+            screen.blit(txt, rect)
+
         if world.state != C.STATE_INFILTRATE and world.state != C.STATE_EXFILTRATE:
             return
 
@@ -357,9 +407,15 @@ class HUD:
         # 底部这行字直接压在地板上，"潜行中"那种低饱和绿在暖色地板上几乎消失。
         # 底板透明度**不跟着文字走**：文字可以淡（它是状态，不该抢戏），
         # 但底板必须够实，否则"淡淡的一层灰"叠在深色地板上等于没画。
-        plate = rect.inflate(26, 10)
+        #
+        # 形状从"方角 + 10px 内边距"改成胶囊：原来那块方板在底栏上方孤零零
+        # 悬着，看着像一个没接线的按钮。圆角 + 细边之后它才读作"状态标签"，
+        # 而不是"可以点的东西"。
+        plate = rect.inflate(38, 12)
         bg = pygame.Surface(plate.size, pygame.SRCALPHA)
-        bg.fill((10, 12, 16, 165))
+        bg.fill((10, 12, 16, 168))
+        pygame.draw.rect(bg, (*color, 90), bg.get_rect(), width=1,
+                         border_radius=plate.h // 2)
         screen.blit(bg, plate.topleft)
         screen.blit(surf, rect)
 
@@ -522,8 +578,14 @@ class HUD:
         `best_label` 由调用方决定拿哪条纪录：正式局是跨五关的"最佳纪录"，
         跳关局是这一关的"本关最佳"。文案跟着数据走，而不是让结算页
         自己猜"这个 dict 是哪一种"——它没有足够的信息去猜。
+
+        缩放与否**由卡片自身的实际高度决定**，不再用固定的窗口高度阈值：
+        卡片高度随内容变（拿到几项风格分、有没有新纪录），最坏情况 781px，
+        768 高的笔记本窗口里只剩 5px 余量 —— 那种"刚好塞进去"是最容易
+        在别的字号/语言下崩掉的版式。量出来放不下就整页等比缩。
         """
-        if C.WINDOW_H < END_FALLBACK_H and (C.WINDOW_W, C.WINDOW_H) != END_DESIGN:
+        _blocks, need_h = self._end_layout(world, best, new_record, best_label)
+        if need_h + 48 > C.WINDOW_H or END_CARD_W + 48 > C.WINDOW_W:
             self._draw_end_scaled(screen, world, best, new_record, t, best_label)
             return
         self._draw_end_card(screen, world, best, new_record, t, best_label)
@@ -551,183 +613,194 @@ class HUD:
         screen.blit(scaled, scaled.get_rect(
             center=(C.WINDOW_W // 2, C.WINDOW_H // 2)))
 
-    def _draw_end_card(self, screen, world, best: dict, new_record: bool,
-                       t: float, best_label: str = "最佳纪录") -> None:
-        if self._overlay is None:
-            self._overlay = pygame.Surface((C.WINDOW_W, C.WINDOW_H), pygame.SRCALPHA)
-            self._overlay.fill((0, 0, 0, 185))
-        screen.blit(self._overlay, (0, 0))
+    def _wrap_text(self, text: str, size: int, color, max_w: int) -> list:
+        """按像素宽度折行。中文没有空格可断，只能逐字量。
 
-        cx, cy = C.WINDOW_W // 2, C.WINDOW_H // 2
+        失败原因是一整句话（"巡逻哨兵从你东边贴上来抓住了你 —— 它还没确认
+        你的位置，是你在它眼皮底下走过去了"），17px 下宽 580px。在 1280 的
+        屏幕上放得下，但它是一条**横贯屏幕的细线**，读起来不像台词，
+        更像一行日志。折成两行之后，它才回到"结算页在跟你说话"的位置。
+        """
+        lines, cur = [], ""
+        for ch in str(text):
+            trial = cur + ch
+            if cur and render(trial, size, color).get_width() > max_w:
+                lines.append(cur)
+                cur = ch
+            else:
+                cur = trial
+        if cur:
+            lines.append(cur)
+        return lines
 
-        if world.state == C.STATE_VICTORY:
+    def _end_layout(self, world, best: dict, new_record: bool, best_label: str):
+        """把结算页排成一张带真实行高的块清单，并算出卡片尺寸。
+
+        为什么改成"先量后画"：原来这一页是一串 `cy-258`、`cy-150`、`cy+4`
+        的硬编码偏移，行数一变（拿到几项风格分、有没有新纪录、是不是失败）
+        就靠一堆手算的 nudge 去躲底栏 —— 躲得过来，但每改一次都是在赌。
+        现在所有块按顺序往下堆，卡片高度由内容反推，加一行不用动任何偏移量。
+
+        返回值有缓存：结算页是静态的，同一局的版式不该每帧重算
+        （折行要逐字渲染几十次，60fps 下那个开销是看得见的）。
+        """
+        victory = world.state == C.STATE_VICTORY
+        bonus = world.style_bonus() if victory else []
+        penalised = victory and world.style_total() < sum(v for _, v in bonus)
+        sig = (world.state, round(world.elapsed, 1), world.spotted, world.kills,
+               world.bodies_found, world.score() if victory else -1,
+               tuple(bonus), penalised, bool(new_record),
+               best.get("score") if best else None, best_label)
+        if self._end_sig == sig and self._end_blocks:
+            return self._end_blocks, self._end_card_h
+
+        if victory:
             title, tcol = "任务完成", (120, 240, 190)
             rank = world.rank()
-            rcol = {
-                "S": (255, 215, 0), "A": (120, 240, 190),
-                "B": (120, 200, 255), "C": (200, 200, 200),
-            }[rank]
+            rcol = {"S": (255, 215, 0), "A": (120, 240, 190),
+                    "B": (120, 200, 255), "C": (200, 200, 200)}[rank]
         else:
             title, tcol = "任务失败", (255, 84, 64)
             rank, rcol = "-", (200, 200, 200)
 
-        # ---- 第一段：顶部固定件（标题 / 失败原因 / 评级章） ----
-        # 66px 的标题行高 88，占 cy-194 ~ cy-106；评级章上沿要在 cy-215 之下
-        surf = self.tc.get("end_title", title, 62, tcol, bold=True)
-        screen.blit(surf, surf.get_rect(center=(cx, cy - 258)))
+        W = END_CARD_W
+        inner = W - 88                     # 左右各 44 的内边距
+        # (surface, 上方间距, 落点方式)：center = 水平居中，full = 内容区左对齐
+        blocks = [(self.tc.get("end_title", title, 56, tcol, bold=True), 0, "center")]
 
-        # 失败时写清"谁抓的·从哪来·当时多近"：没有这句，失败画面只是
-        # 一句"任务失败"，玩家学不到任何可迁移的教训。
-        if world.state == C.STATE_DEFEAT:
+        if victory:
+            blocks.append((self.tc.get("end_rank", rank, 96, rcol, bold=True),
+                           12, "center"))
+            blocks.append((self.tc.get("end_rank_label", "评级", 15,
+                                       (138, 148, 164)), 6, "center"))
+        else:
             reason = self._defeat_reason(world)
             if reason:
-                r = self.tc.get("end_reason", reason, 17, (255, 170, 150))
-                screen.blit(r, r.get_rect(center=(cx, cy - 196)))
+                for i, line in enumerate(self._wrap_text(reason, 17,
+                                                         (255, 170, 150), inner)):
+                    blocks.append((self.tc.get(f"end_reason_{i}", line, 17,
+                                               (255, 170, 150)),
+                                   20 if i == 0 else 3, "center"))
 
-        if world.state == C.STATE_VICTORY:
-            # 93px 的评级字，行高 127 —— 上沿必须落在 cy-215 才不压下面的统计表
-            badge = self.tc.get("end_rank", rank, 93, rcol, bold=True)
-            screen.blit(badge, badge.get_rect(center=(cx, cy - 150)))
-            sub = self.tc.get("end_rank_label", "评级", 17, C.COL_TEXT_DIM)
-            screen.blit(sub, sub.get_rect(center=(cx, cy - 78)))
+        # 分隔线：标题区和数据区之间要有一道，否则"任务完成"和下面那张表
+        # 会读成一段连续的文本
+        rule = pygame.Surface((inner, 1), pygame.SRCALPHA)
+        rule.fill((*tcol, 46))
+        blocks.append((rule, 20, "full"))
 
-        # ---- 第二段：先算清楚每一行占多高，再决定画在哪 ----
-        # 结算页是纵向堆叠、行数还随内容变（拿到几项风格分就有几行），
-        # 边算边画的话，一遇到"多一行"就会撞上下面已经画好的东西。
-        # 所以先把所有候选行排成一张待画清单（带真实行高），
-        # 定完版式再统一 blit —— 布局和绘制彻底分开。
         stats = []
-        # 辅助模式放在第一行：结算页是"这一局的结果"，而"这一局不算数"
+        # 辅助模式放第一行：结算页是"这一局的结果"，而"这一局不算数"
         # 比用时/被发现都更该先读到。
         if getattr(world, "assist", False):
             stats.append(("辅助模式", "开 · 不计纪录"))
-        stats += [
-            ("用时", f"{world.elapsed:.1f} 秒"),
-            ("被发现", f"{world.spotted} 次"),
-            ("击倒", f"{world.kills} 人"),
-        ]
-        # 只在真发生过时才占一行：S 档玩家不该在结算页看到"尸体暴露 0 次"
+        stats += [("用时", f"{world.elapsed:.1f} 秒"),
+                  ("被发现", f"{world.spotted} 次"),
+                  ("击倒", f"{world.kills} 人")]
+        # 只在真发生过时才占一行：S 档玩家不该看到"尸体暴露 0 次"
         if world.bodies_found:
             stats.append(("尸体暴露", f"{world.bodies_found} 次"))
         # 得分只在通关时显示。失败也给分是错的：得分衡量的是"完成任务的效率"，
         # 任务没完成就没有效率可言 —— 而且"被秒抓却拿 880 分"比 0 分更像 bug。
-        if world.state == C.STATE_VICTORY:
-            stats.append(("得分", str(world.score())))
-        else:
-            stats.append(("进度", self._progress_text(world)))
-        # 行距必须 ≥ 行高：22px 字号的实际行高是 31（含上下留白），
-        # 写 30 会每行蹭掉 1px —— 单看一处像"没对齐"，连着四行就是"糊"。
-        stat_rows = []
+        stats.append(("得分", str(world.score())) if victory
+                     else ("进度", self._progress_text(world)))
         for i, (label, value) in enumerate(stats):
-            l = self.tc.get(f"stat_l{i}", label, 19, C.COL_TEXT_DIM)
-            v = self.tc.get(f"stat_v{i}", value, 22, C.COL_TEXT, bold=True)
-            stat_rows.append((max(l.get_height(), v.get_height()), l, v))
+            l = self.tc.get(f"stat_l{i}", label, 18, (146, 156, 172))
+            v = self.tc.get(f"stat_v{i}", value, 21, C.COL_TEXT, bold=True)
+            h = max(l.get_height(), v.get_height())
+            row = pygame.Surface((inner, h), pygame.SRCALPHA)
+            # 标签右对齐到中线、数值左对齐到中线：数值列左对齐时小数点
+            # 对不齐，比较大小的动作要重新数位数。
+            row.blit(l, l.get_rect(midright=(inner // 2 - 14, h // 2)))
+            row.blit(v, v.get_rect(midleft=(inner // 2 + 14, h // 2)))
+            blocks.append((row, 16 if i == 0 else 8, "full"))
 
-        # ---- 第三段：底部先钉死，中间的空白交给风格分去填 ----
-        # 提示/新纪录/最佳纪录都在底部，位置固定；中间那块的高度是靠
-        # 剩下的空白算出来的，放不下就整组缩字号 —— 而不是硬挤上去叠字。
-        hint_surf = self.tc.get("end_hint", "TAB 复盘    ·    R 再来一局    ·    ESC 回主菜单",
-                                20, (255, 255, 120))
-        hint_y = C.WINDOW_H - 44
-        if new_record and world.state == C.STATE_VICTORY:
-            nr_y = hint_y - 52
-            best_y = nr_y - 46
-        else:
-            nr_y = None
-            best_y = hint_y - 44
+        if bonus:
+            blocks.append((self.tc.get("style_head", "风格分", 14,
+                                       (132, 142, 158)), 18, "center"))
+            for i, (name, val) in enumerate(bonus):
+                blocks.append((self.tc.get(f"style_{i}", f"{name}  +{val}", 16,
+                                           (140, 208, 178)), 5, "center"))
+            if penalised:
+                # 出现了反向扣分（反复被同一人发现）：单独说清楚，
+                # 否则玩家会算不明白"分项加起来对不上总分"
+                blocks.append((self.tc.get("style_pen", "反复被发现  −40", 16,
+                                           (232, 128, 118)), 5, "center"))
 
-        if best:
-            line = (f"{best_label}  {best.get('score', 0)} 分  ·  "
+        rule2 = pygame.Surface((inner, 1), pygame.SRCALPHA)
+        rule2.fill((120, 130, 148, 40))
+        blocks.append((rule2, 20, "full"))
+
+        # 最佳纪录：**有分数才显示**。原来只判 `if best:`，而 best 是
+        # records.load() 的返回值 —— 一局没打过时它是
+        # {"style":…, "levels":0, "per_level":{}}，非空但没有任何成绩，
+        # 于是页面上印出"最佳纪录 0 分 · 0 秒 · - 评级"。
+        # 那不是"没有纪录"，那是坏数据。
+        if best and best.get("score"):
+            text = (f"{best_label}  {best.get('score', 0)} 分  ·  "
                     f"{best.get('time', 0)} 秒  ·  {best.get('rank', '-')} 评级")
-            # 时间戳接在同一行末尾，不另起一行：底部这块是靠 nudge 往上挪才
-            # 不压底栏的，多插一行会连带把上面整组元素的间距算错。
             when = records.when_label(best)
             if when:
-                line += f"  ·  {when}"
+                text += f"  ·  {when}"
             legacy = records.legacy_label(best, len(L.LEVELS))
             if legacy:
-                line += f"  ·  {legacy}"
-            b = self.tc.get("end_best", line, 18, (255, 215, 140))
+                text += f"  ·  {legacy}"
+            blocks.append((self.tc.get("end_best", text, 17, (255, 215, 140)),
+                           0, "center"))
         else:
-            # 不能用 "暂无最佳纪录"：这里要是把"暂无最佳纪录"当整行显示，
-            # 外层再拼一次"最佳纪录"就成了"最佳纪录 暂无最佳纪录 · A 评级"。
-            b = self.tc.get("end_best", f"{best_label}  暂无", 18, C.COL_TEXT_DIM)
-        b_rect = b.get_rect(center=(cx, best_y))
+            blocks.append((self.tc.get("end_best", f"{best_label}  暂无", 17,
+                                       (118, 128, 144)), 0, "center"))
 
-        # 结算页浮在 HUD 之上，但 HUD 的底栏**没有**让位（体力/弹药/石子/护盾
-        # 仍然画着）。上半版式是钉死的，动不了，所以避让只能由底部完成：
-        # 如果"最佳纪录"这一行会压到底栏或引导气泡，就把整套底部提示
-        # 整体上移到气泡上方 —— 这是唯一不会破坏纵向节奏的解法。
-        tip_rect = self._tip_rect()
-        bottom_box = pygame.Rect(0, C.WINDOW_H - 152, C.WINDOW_W, 152)
-        nudge = 0
-        if b_rect.colliderect(bottom_box) or (
-                tip_rect is not None and b_rect.colliderect(tip_rect)):
-            top = tip_rect.top if tip_rect is not None else C.WINDOW_H - 152
-            nudge = best_y - (top - 26)        # > 0 表示要往上挪这么多
-        if nudge > 0:
-            hint_y -= nudge
-            best_y -= nudge
-            if nr_y is not None:
-                nr_y -= nudge
-            b_rect = b.get_rect(center=(cx, best_y))
-        # "★ 新纪录 ★" 是 26px 粗体、行高 35，而它到"最佳纪录"之间只留了 46px
-        # 的**中心距** —— 两个中心一相减就只剩 11px，字身会啃到上面那行的边。
-        # 这个间距也跟着一起挪，等于没挪。所以整体上移之后要把间隔重新撑开。
-        if nudge > 0 and nr_y is not None:
-            nr_h = self.tc.get("end_new", "★ 新纪录 ★", 26, (255, 226, 120),
-                               bold=True).get_height()
-            nr_y = min(nr_y, b_rect.top - 6 - nr_h // 2)
+        if new_record and victory:
+            blocks.append((self.tc.get("end_new", "★ 新纪录 ★", 24,
+                                       (255, 226, 120), bold=True), 10, "new"))
 
-        # 统计表：紧跟在评级章下方，行距按真实行高推
-        y = cy + 4
-        for h, l, v in stat_rows:
-            step = max(32, h + 4)
-            screen.blit(l, l.get_rect(midright=(cx - 16, y)))
-            screen.blit(v, v.get_rect(midleft=(cx + 16, y)))
-            y += step
+        # 提示从亮黄降到"沙色"：它原来和标题同一种视觉重量，
+        # 一页上有两样最亮的东西，眼睛会先落在"按什么键"上。
+        blocks.append((self.tc.get("end_hint",
+                                   "TAB 复盘    ·    R 再来一局    ·    ESC 回主菜单",
+                                   18, (198, 190, 154)), 22, "center"))
 
-        screen.blit(b, b_rect)
+        total = sum(s.get_height() + gap for s, gap, _k in blocks)
+        # 只算高度、不在这里定位：卡片画在哪个窗口尺寸下由调用方决定
+        # （原生 or 先画到 1280x960 再缩），版式本身与窗口无关。
+        self._end_sig, self._end_blocks, self._end_card_h = sig, blocks, total + 76
+        return blocks, self._end_card_h
 
-        if nr_y is not None:
-            pulse = 0.6 + 0.4 * math.sin(t * 5)
-            nr = self.tc.get("end_new", "★ 新纪录 ★", 26, (255, 226, 120), bold=True)
-            nr = nr.copy()
-            nr.set_alpha(int(140 + 115 * pulse))
-            screen.blit(nr, nr.get_rect(center=(cx, nr_y)))
+    def _draw_end_card(self, screen, world, best: dict, new_record: bool,
+                       t: float, best_label: str = "最佳纪录") -> None:
+        if self._overlay is None or self._overlay.get_size() != (C.WINDOW_W, C.WINDOW_H):
+            self._overlay = pygame.Surface((C.WINDOW_W, C.WINDOW_H), pygame.SRCALPHA)
+            self._overlay.fill((0, 0, 0, 196))
+        screen.blit(self._overlay, (0, 0))
 
-        screen.blit(hint_surf, hint_surf.get_rect(center=(cx, hint_y)))
+        blocks, card_h = self._end_layout(world, best, new_record, best_label)
+        rect = pygame.Rect(0, 0, END_CARD_W, card_h)
+        rect.center = (C.WINDOW_W // 2, C.WINDOW_H // 2)
+        cx = rect.centerx
 
-        # ---- 风格分：填在统计表和"最佳纪录"之间，越界就整组缩小 ----
-        # 只列真的拿到的项 —— 没拿到什么都不显示，塞一排"未达成"只是在提醒失败。
-        bonus = world.style_bonus() if world.state == C.STATE_VICTORY else []
-        if not bonus:
-            return
-        penalised = world.style_total() < sum(v for _, v in bonus)
-        rows = len(bonus) + (1 if penalised else 0)
-        room = (b_rect.top - 14) - (y + 16)          # 可用高度
-        for size, head, step, gap in ((16, 15, 22, 8), (15, 14, 20, 6),
-                                      (14, 13, 18, 4), (13, 12, 17, 2)):
-            need = gap + step + rows * step
-            if need <= room:
-                break
-        else:
-            return                                # 实在放不下：宁可不显示
-        y += gap
-        head = self.tc.get(f"style_head_{size}", "风格分", head, (140, 150, 165))
-        screen.blit(head, head.get_rect(center=(cx, y)))
-        y += step
-        for i, (name, val) in enumerate(bonus):
-            row = self.tc.get(f"style_{i}_{size}", f"{name}  +{val}", size,
-                              (150, 220, 190))
-            screen.blit(row, row.get_rect(center=(cx, y)))
-            y += step
-        if penalised:
-            # 出现了反向扣分（反复被同一人发现）：单独说清楚，
-            # 否则玩家会算不明白"分项加起来对不上总分"
-            pen = self.tc.get(f"style_pen_{size}", "反复被发现  −40", size,
-                              (235, 130, 120))
-            screen.blit(pen, pen.get_rect(center=(cx, y)))
+        # 卡片：比原来那层纯文字多一个容器。没有它的时候，标题和数字是直接
+        # 浮在游戏画面上的，左上角还杵着"在岗 17/17" —— 一页账算得像弹幕。
+        draw_panel(screen, rect, alpha=234)
+        # 顶部一条 3px 强调线：绿=通关、红=失败，缩到 0.6 倍也认得出
+        tcol = (120, 240, 190) if world.state == C.STATE_VICTORY else (255, 84, 64)
+        pygame.draw.rect(screen, tcol, (rect.x + 2, rect.y + 1, rect.w - 4, 3),
+                         border_radius=2)
+
+        y = rect.y + 38
+        for surf, gap, kind in blocks:
+            y += gap
+            if kind == "full":
+                screen.blit(surf, (rect.x + 44, y))
+            elif kind == "new":
+                # "新纪录"是这一页上唯一会动的东西：别的都在报数，它在庆祝
+                pulse = 0.55 + 0.45 * math.sin(t * 5)
+                s = surf.copy()
+                s.set_alpha(int(120 + 135 * pulse))
+                screen.blit(s, s.get_rect(center=(cx, y + surf.get_height() // 2)))
+            else:
+                screen.blit(surf, surf.get_rect(
+                    center=(cx, y + surf.get_height() // 2)))
+            y += surf.get_height()
 
     # ============ 复盘页（结算页按 TAB）============
     def draw_review(self, screen, brief: dict, t: float) -> None:
@@ -764,116 +837,166 @@ class HUD:
             screen.blit(scaled, scaled.get_rect(
                 center=(C.WINDOW_W // 2, C.WINDOW_H // 2)))
 
+    # 三列之间的两道空隙。34/30 是"够分开、又不至于读成两张表"的距离。
+    _RV_G1 = 34
+    _RV_G2 = 30
+
     def _review_layout(self, brief: dict):
         """把所有块排好位置，返回 (面板矩形, [(surface, (x, y))])。
 
         单独一个函数是为了**能测**：`test_w30` 直接检查"任意两块不重叠、
         整页在设计尺寸内"，不用截图也不用眼看。版式错了是静默的 ——
         文字叠字不会报错，只会让人读不懂。
+
+        两条硬规矩，改版式时别破：
+
+        1. 列宽按内容量出来，不写死。原来三列钉在 660 宽的透明板上，
+           内容只用到 300 多，右边三百多像素是一整片空 —— 面板跟着
+           那块空板子一起宽，整页看着像"没写完"。
+        2. 整页共用一条左边缘。改成按内容量宽之后，如果每块各自居中，
+           列就不再对齐（宽度不同的块中心对齐，左边缘必然错开）。
+           所以：先算出一列的宽度 `col_w`，所有正文块左对齐到同一条线，
+           标题/副标题/脚注在这条线围成的区间里居中。
         """
         if self._rv_src is brief and self._rv_placed:
             return self._rv_rect, self._rv_placed
 
         W, H = END_DESIGN
-        cx = W // 2
         levels = brief.get("levels") or []
+        events = brief.get("events") or []
         done = bool(levels) and bool(levels[-1].get("completed"))
 
-        blocks = []          # (surface, 上方留白)
+        # ---- 1. 量列宽 ----
+        h0 = self.tc.get("rv_h0", "关卡", 14, (120, 130, 145))
+        h1 = self.tc.get("rv_h1", "用时", 14, (120, 130, 145))
+        h2 = self.tc.get("rv_h2", "本关发生", 14, (120, 130, 145))
+        rows = [(self._review_name(row), self._review_time(row),
+                 self._review_cnt(row)) for row in levels]
+        evs = [(self.tc.get(f"rv_et{i}", f"{float(when):.1f}s", 18,
+                            (255, 215, 140), bold=True),
+                self.tc.get(f"rv_el{i}", str(label), 18, (226, 232, 240)))
+               for i, (when, label) in enumerate(events)]
+
+        c1 = max([h0.get_width()] + [r[0].get_width() for r in rows])
+        # 第二列是数字列：右边缘必须对齐，所以宽度取"最宽的那个"
+        c2 = max([h1.get_width()] + [r[1].get_width() for r in rows]
+                 + [e[0].get_width() for e in evs])
+        c3 = max([h2.get_width()] + [r[2].get_width() for r in rows]
+                 + [e[1].get_width() for e in evs])
+        # 空事件那句"没什么可记的"也得算进去，否则它会顶出面板
+        noev = self.tc.get("rv_noev", "这一局没有触发任何值得记录的事件",
+                           16, C.COL_TEXT_DIM)
+        c3 = max(c3, noev.get_width())
+
+        x2 = c1 + self._RV_G1 + c2          # 第二列右边缘
+        x3 = x2 + self._RV_G2               # 第三列左边缘
+        col_w = x3 + c3
+
+        # ---- 2. 按量好的列宽拼块 ----
+        blocks = []          # (surface, 上方留白, 对齐方式)
         blocks.append((self.tc.get("rv_title", "复 盘", 42, (226, 232, 240),
-                                   bold=True), 0))
+                                   bold=True), 0, "center"))
         sub = (f"{'通关' if done else '失败'} · 累计 "
                f"{float(brief.get('elapsed', 0.0)):.1f} 秒 · {len(levels)} 关")
-        blocks.append((self.tc.get("rv_sub", sub, 17, C.COL_TEXT_DIM), 4))
+        blocks.append((self.tc.get("rv_sub", sub, 17, C.COL_TEXT_DIM), 4,
+                       "center"))
 
-        blocks.append((self._review_label("rv_sec1", "逐关"), 20))
-        blocks.append((self._review_header(), 4))
-        for row in levels:
-            blocks.append((self._review_row(row), 3))
+        blocks.append((self._review_label("rv_sec1", "逐关", col_w), 20, "left"))
+        blocks.append((self._review_header(h0, h1, h2, col_w, x2, x3), 4,
+                       "left"))
+        for name, when, cnt in rows:
+            blocks.append((self._review_row(name, when, cnt, col_w, x2, x3), 3,
+                           "left"))
 
-        blocks.append((self._review_label("rv_sec2", "关键时刻"), 22))
-        events = brief.get("events") or []
-        if events:
-            for i, (when, label) in enumerate(events):
-                blocks.append((self._review_event(i, when, label), 3))
+        blocks.append((self._review_label("rv_sec2", "关键时刻", col_w), 22,
+                       "left"))
+        if evs:
+            for i, (t, s) in enumerate(evs):
+                blocks.append((self._review_event(t, s, col_w, x2, x3), 3,
+                               "left"))
         else:
-            blocks.append((self.tc.get("rv_noev",
-                                       "这一局没有触发任何值得记录的事件",
-                                       16, C.COL_TEXT_DIM), 6))
+            blocks.append((noev, 6, "left"))
 
         blocks.append((self.tc.get("rv_foot",
                                    "TAB 返回结算    ·    R 再来一局    ·    ESC 回主菜单",
-                                   17, (255, 255, 120)), 24))
+                                   17, (255, 255, 120)), 24, "center"))
 
-        total = sum(s.get_height() + gap for s, gap in blocks)
+        # ---- 3. 竖直堆叠 ----
+        total = sum(s.get_height() + gap for s, gap, _a in blocks)
         y = max(16, (H - total) // 2)
+        # 正文列宽取所有块的较大者：脚注比表格宽时，表格不能被挤得换行
+        col_span = max(col_w, max(s.get_width() for s, _g, _a in blocks))
+        left = (W - col_span) // 2
         placed = []
-        for surf, gap in blocks:
+        for surf, gap, align in blocks:
             y += gap
-            placed.append((surf, (cx - surf.get_width() // 2, y)))
+            x = left if align == "left" else left + (col_span - surf.get_width()) // 2
+            placed.append((surf, (x, y)))
             y += surf.get_height()
 
-        left = min(pos[0] for _, pos in placed)
-        right = max(pos[0] + s.get_width() for s, pos in placed)
-        top = min(pos[1] for _, pos in placed)
-        bottom = max(pos[1] + s.get_height() for s, pos in placed)
-        rect = pygame.Rect(left - 46, top - 32,
-                           (right - left) + 92, (bottom - top) + 62)
+        ink_l = min(pos[0] for _, pos in placed)
+        ink_r = max(pos[0] + s.get_width() for s, pos in placed)
+        ink_t = min(pos[1] for _, pos in placed)
+        ink_b = max(pos[1] + s.get_height() for s, pos in placed)
+        rect = pygame.Rect(ink_l - 46, ink_t - 32,
+                           (ink_r - ink_l) + 92, (ink_b - ink_t) + 62)
         rect.clamp_ip(pygame.Rect(0, 0, W, H))
 
         self._rv_src, self._rv_rect, self._rv_placed = brief, rect, placed
         return rect, placed
 
-    def _review_header(self):
-        """表头。列位是钉死的 660 宽：关卡 0 / 用时右对齐到 316 / 本关发生 350。
-
-        "用时" 右对齐而不是左对齐，是因为这一列装的是数字 —— 数值列左对齐，
-        小数点对不齐，读起来要重新数位数；而右对齐之后 "66.3 秒" 和
-        "87.4 秒（未完成）" 的右边缘在一条线上，扫一眼就能比大小。
-        """
-        W = 660
-        surf = pygame.Surface((W, 20), pygame.SRCALPHA)
-        for x, text in ((0, "关卡"), (316, "用时"), (350, "本关发生")):
-            s = self.tc.get(f"rv_h{x}", text, 14, (120, 130, 145))
-            surf.blit(s, (x - s.get_width() if text == "用时" else x, 0))
+    def _review_header(self, h0, h1, h2, col_w: int, x2: int, x3: int):
+        """表头。列位由 `_review_layout` 量出来，这里只管摆。"""
+        h = max(h0.get_height(), h1.get_height(), h2.get_height())
+        surf = pygame.Surface((col_w, h), pygame.SRCALPHA)
+        surf.blit(h0, (0, h - h0.get_height()))
+        surf.blit(h1, (x2 - h1.get_width(), h - h1.get_height()))
+        surf.blit(h2, (x3, h - h2.get_height()))
         return surf
 
-    def _review_label(self, key: str, text: str):
+    def _review_label(self, key: str, text: str, col_w: int):
         """分区标题：贴在表格左边缘，而不是整页居中。
 
         居中看起来像"下一段的标题"，左对齐才像"这一段属于上面那张表"——
         复盘页的两个分区都在讲同一件事（这一局发生过什么），
         让它们和表格共用一条左边线，比各自居中更像一份东西。
         """
-        surf = pygame.Surface((660, 22), pygame.SRCALPHA)
+        surf = pygame.Surface((col_w, 22), pygame.SRCALPHA)
         s = self.tc.get(key, text, 15, (255, 215, 140), bold=True)
         surf.blit(s, (0, 0))
         return surf
 
-    def _review_row(self, row: dict):
-        """一行逐关拆解：关卡名 / 本关用时 / 本关发生过什么。
+    def _review_name(self, row: dict):
+        return self.tc.get(
+            f"rv_n{row.get('idx')}",
+            str(row.get("name") or f"第 {int(row.get('idx', 0)) + 1} 关"),
+            18, (226, 232, 240))
 
-        用一块固定宽的透明面板拼列，而不是把三列各自居中 —— 居中的表，
-        每行左边缘都不一样，读起来像三段互不相干的文字。
-        """
-        W = 660
+    def _review_time(self, row: dict):
         completed = bool(row.get("completed", True))
-        name = self.tc.get(f"rv_n{row.get('idx')}",
-                           str(row.get("name") or f"第 {int(row.get('idx', 0)) + 1} 关"),
-                           18, (226, 232, 240))
         when = f"{float(row.get('time', 0.0)):.1f} 秒"
         if not completed:
             when += "（未完成）"
-        t = self.tc.get(f"rv_t{row.get('idx')}_{completed}",
-                        when, 18,
-                        (200, 210, 225) if completed else (255, 150, 130))
-        cnt = self.tc.get(f"rv_c{row.get('idx')}", self._review_counters(row),
-                          16, C.COL_TEXT_DIM)
-        h = max(name.get_height(), t.get_height(), cnt.get_height())
-        surf = pygame.Surface((W, h), pygame.SRCALPHA)
+        # 18px 的"（未完成）"会把第二列撑到 130 宽，整张表跟着变宽。
+        # 代价是值得的：这一列的意义就是"哪一关没走完"，不能省。
+        return self.tc.get(f"rv_t{row.get('idx')}_{completed}", when, 18,
+                           (200, 210, 225) if completed else (255, 150, 130))
+
+    def _review_cnt(self, row: dict):
+        return self.tc.get(f"rv_c{row.get('idx')}",
+                           self._review_counters(row), 16, C.COL_TEXT_DIM)
+
+    def _review_row(self, name, when, cnt, col_w: int, x2: int, x3: int):
+        """一行逐关拆解：关卡名 / 本关用时 / 本关发生过什么。
+
+        三列共用一块底板的宽度，按量出来的列位摆 —— 居中的表，每行左边缘
+        都不一样，读起来像三段互不相干的文字。
+        """
+        h = max(name.get_height(), when.get_height(), cnt.get_height())
+        surf = pygame.Surface((col_w, h), pygame.SRCALPHA)
         surf.blit(name, (0, (h - name.get_height()) // 2))
-        surf.blit(t, (316 - t.get_width(), (h - t.get_height()) // 2))
-        surf.blit(cnt, (350, (h - cnt.get_height()) // 2))
+        surf.blit(when, (x2 - when.get_width(), (h - when.get_height()) // 2))
+        surf.blit(cnt, (x3, (h - cnt.get_height()) // 2))
         return surf
 
     @staticmethod
@@ -892,14 +1015,15 @@ class HUD:
                 parts.append(f"{label} {n}")
         return "  ·  ".join(parts) if parts else "没被发现过，也没动手"
 
-    def _review_event(self, i: int, when: float, label: str):
-        """一条关键时刻：时间右对齐到 96px，说法左对齐到 110px。"""
-        W = 660
-        t = self.tc.get(f"rv_et{i}", f"{float(when):.1f}s", 18,
-                        (255, 215, 140), bold=True)
-        s = self.tc.get(f"rv_el{i}", str(label), 18, (226, 232, 240))
+    def _review_event(self, t, s, col_w: int, x2: int, x3: int):
+        """一条关键时刻。时刻右对齐到和"用时"同一条线，说法落在第三列。
+
+        关键时刻和逐关表不是两张表：它们回答的是同一个问题的一半
+        （"哪一关慢"和"哪一刻出事"）。让时刻和画面共用第二列的右边缘，
+        眼睛才不用在两套坐标之间来回换。
+        """
         h = max(t.get_height(), s.get_height())
-        surf = pygame.Surface((W, h), pygame.SRCALPHA)
-        surf.blit(t, (96 - t.get_width(), (h - t.get_height()) // 2))
-        surf.blit(s, (110, (h - s.get_height()) // 2))
+        surf = pygame.Surface((col_w, h), pygame.SRCALPHA)
+        surf.blit(t, (x2 - t.get_width(), (h - t.get_height()) // 2))
+        surf.blit(s, (x3, (h - s.get_height()) // 2))
         return surf

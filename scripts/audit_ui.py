@@ -241,8 +241,10 @@ def collect(g: Game):
     w.bodies_found = 0
     args.update(world=w)
     end_rects = {}
-    # 底栏（体力/弹药/石子/护盾）在结算页上仍然画着，必须和结算卡片一起比
-    _merge(end_rects, _hud_rects(g, args))
+    # 底栏**不再**和结算页一起比：结算 / 过场时 `_render` 整层收起 HUD
+    # （`overlay_screen` 那条判断），屏幕上只剩卡片。原来把 HUD 硬塞进这一组，
+    # 是在比"永远不会同屏的两层" —— 改完卡片之后它报出的 21 处重叠全是假的。
+    # 卡片和窗口边界的检查仍然有效（bounds 那一段）。
     _merge(end_rects, _run(g, "结算页", g.hud.draw_end,
                            w, g.best, True, g._time_accum))
 
@@ -263,6 +265,17 @@ def find_overlaps(rects):
     判据：两块**不是同一次绘制**的区域相交，且**没有任何一层同时出现在
     两块里**（同层 = 同一个面板/同一段文字，压住自己是正常的）。
     这样既放过"面板 + 面板里的文字"，又抓得住"石子圆点 + 投石字样"。
+
+    ## 同层内部的叠字（v1.9 补的洞）
+
+    上面那条"同层就跳过"曾经漏掉一个真 bug：状态面板里的"全图警觉 19s"
+    和"用时/被发现"两行**都由 `_draw_status_panel` 画**，于是共享同一个
+    标签，被当成"自己压自己"跳过了 —— 而它们在 x=223~226、y=52~68 实打实
+    叠了 3x16 像素，屏幕上读成"被发现 0 次全图警觉 19s"。
+
+    所以同层里再加一档：**互相包含**（面板包住自己的文字、底板包住自己的
+    字）算正常；**互不包含却相交**（两行字错位叠在一起）就是 bug。
+    这条规则不需要知道谁是谁的父级，只看几何关系。
     """
     keys = list(rects.keys())
     bad = []
@@ -273,6 +286,10 @@ def find_overlaps(rects):
             if inter.width <= 0 or inter.height <= 0:
                 continue
             if set(rects[keys[i]]) & set(rects[keys[j]]):
+                # 同层：包含关系是父子，放过；互不包含的相交是叠字，抓
+                if r1.contains(r2) or r2.contains(r1):
+                    continue
+                bad.append((r1, rects[keys[i]], r2, rects[keys[j]], inter))
                 continue
             bad.append((r1, rects[keys[i]], r2, rects[keys[j]], inter))
     return bad
@@ -347,6 +364,14 @@ def main(argv: list[str] | None = None) -> int:
 def report(rects, label: str = "", mode: str = "overlap") -> int:
     tag = f"[{label}] " if label else ""
     print(f"\n{tag}录到 {len(rects)} 个 UI 落点")
+    if not rects:
+        # 0 个落点打绿勾是假的：什么都没量，也就什么都没验。
+        # 结算页在小窗口下走的是"整张卡片等比缩"那条路（先画到 1280x960
+        # 的离屏画布再缩），记账画布只看得到缩完之后的那一次 blit，
+        # 里面每一行都没有落点。这种"没量到"必须自己说出来 ——
+        # 否则一张全绿的表会让人以为这条路也验过了。
+        print(f"{tag}⚠️ 这一轮没录到任何落点（该版式走了离屏缩放，见 hud._draw_end_scaled）")
+        return 0
     bad = find_overlaps(rects) if mode == "overlap" else []
     outside = find_out_of_bounds(rects)
     if not bad and not outside:

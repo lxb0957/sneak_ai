@@ -34,7 +34,9 @@ _TEXT = (226, 232, 240)
 
 # 背景遮罩：把地图压到"只剩轮廓"的程度，文字才压得住
 # 太亮 → 字和墙缝混在一起；太暗 → 和一整块纯黑没区别（白做）
-_BG_VEIL = (7, 9, 13, 198)
+# 现在文字有卡片兜着，遮罩可以退到 172：地图重新成为"背景"，
+# 而不是被压成一片黑。
+_BG_VEIL = (7, 9, 13, 172)
 
 
 class Menu:
@@ -158,30 +160,29 @@ class Menu:
             self.rects.append((name, rect))
             return rect
 
-        # 顶部细线 + 标题：只做排版，不堆特效
-        pygame.draw.line(screen, (52, 58, 68), (W // 2 - 180, H // 2 - 170),
-                         (W // 2 + 180, H // 2 - 170), 1)
-        # 标题两行之间原来只有 36 像素，而 52 号字的包围盒有 69 高 ——
-        # "STEALTH PROTOCOL" 一直是压在"潜行协议"的下沿上的。菜单没人审计，
-        # 所以这处重叠摆了四个版本；现在用 draw() 记下来的 rect 守着（test_w25）。
-        blit(self.tc.get("title", "潜 行 协 议", 52, (238, 226, 198), bold=True),
-             (W // 2, H // 2 - 116), "title")
-        blit(self.tc.get("sub", "STEALTH PROTOCOL", 17, _FAINT),
-             (W // 2, H // 2 - 66), "sub")
-
-        # 关卡数从注册表里读，不写死 —— 加第三关时这里不该改。
         n = len(L.LEVELS)
+        lv = L.LEVELS[self.sel]
+
+        # ============ 1. 量 ============
+        # 每块先渲染出来、量高度，再决定位置。之前是 `H//2 - 116`、`H//2 + 40`
+        # 这样一路钉死：没有纪录时"一句话"和"操作表"之间会留一个 57 像素的
+        # 空洞，而有了"本关最佳"之后中间那行又会挤到选关行上。菜单没人审计，
+        # 这类错只会静静地摆在那儿（见 test_w25 为什么存在）。
+        title = self.tc.get("title", "潜 行 协 议", 52, (238, 226, 198),
+                            bold=True)
+        sub = self.tc.get("sub", "STEALTH PROTOCOL", 17, _FAINT)
+
         # 辅助模式写在标题下面这句里，而不是只藏在底栏：底栏是"设置",
         # 这一行是"这一局会发生什么"。打开辅助之后就压着回车键开局的人，
         # 至少会在这一行上看到"敌人更弱、成绩不记"。
-        desc = f"{n} 处设施，一趟走完。"
+        desc_text = f"{n} 处设施，一趟走完。"
         if self.assist:
-            desc += "　· 辅助：敌人更弱，成绩不记"
-        blit(self.tc.get(("desc", self.assist), desc, 19,
-                         (255, 196, 140) if self.assist else _DIM),
-             (W // 2, H // 2 - 30), "desc")
+            desc_text += "　· 辅助：敌人更弱，成绩不记"
+        desc = self.tc.get(("desc", self.assist), desc_text, 19,
+                           (255, 196, 140) if self.assist else _DIM)
 
         # 最佳纪录：有就展示，给"能通关"的暗示；没有就不占地方
+        best = None
         if self.best.get("score"):
             line = (f"最佳纪录  {self.best.get('score', 0)} 分 · "
                     f"{self.best.get('time', 0)} 秒 · "
@@ -192,25 +193,16 @@ class Menu:
             legacy = records.legacy_label(self.best, n)
             if legacy:
                 line += f"  ·  {legacy}"
-            blit(self.tc.get("best", line, 18, (255, 215, 140)),
-                 (W // 2, H // 2 + 6), "best")
+            best = self.tc.get("best", line, 18, (255, 215, 140))
 
         rows = [
             "WASD 移动 · Shift 潜行 · Space 冲刺 · 左键 射击",
             "Q / 右键 投石 · Tab 整张地图 · F1 AI 视图",
             "E 拉总闸（第 4 关） · 可捡弹药 / 石子 / 护盾",
         ]
-        # 三行操作摘要（原先是四行）。多出来的这一行是留给选关的：
-        # 四行版本在 1024x768 下最后一行正好顶到"回车开始潜入"上，
-        # 所以这次不是"再塞一行"，是"腾一行"。
-        y = H // 2 + 40
-        for line in rows:
-            blit(self.tc.get(f"ctrl_{y}", line, 16, _DIM), (W // 2, y), "ctrl")
-            y += 24
+        ctrl = [self.tc.get(f"ctrl_{i}", line, 16, _DIM)
+                for i, line in enumerate(rows)]
 
-        # ---- 关卡选择 ----
-        # 左右各一个箭头图形，比"← →"两个字更像可以按的东西
-        lv = L.LEVELS[self.sel]
         label = f"第 {self.sel + 1} 关 · {lv.name}"
         s1 = self.tc.get(("sel", self.sel), label, 19, _TEXT, bold=True)
         s2 = self.tc.get(("sel_st", self.sel, self.cleared),
@@ -219,14 +211,63 @@ class Menu:
         # 文字从 x+16 开始），文字短的时候看不出来，加了"本关最佳 XXX 分"
         # 之后整行变长，贴在一起就显得挤。左右各留 8px，两边对称。
         gap, arrow_w, pad = 14, 16, 8
-        total = (arrow_w * 2 + pad * 2
-                 + s1.get_width() + gap + s2.get_width())
-        cy = H // 2 + 124
-        x = (W - total) // 2
+        sel_w = arrow_w * 2 + pad * 2 + s1.get_width() + gap + s2.get_width()
+        sel_h = max(s1.get_height(), s2.get_height())
+
+        pulse = 150 + 90 * (0.5 + 0.5 * math.sin(t * 2.4))
+        go = self.tc.get(("go", self.sel),
+                         f"回车 潜入第 {self.sel + 1} 关", 24, (120, 240, 190),
+                         bold=True).copy()
+        go.set_alpha(int(pulse))
+
+        # ============ 2. 排 ============
+        # 间距按"信息分组"给，不按行数给：标题组（标题/英文名/一句话）、
+        # 纪录、操作表（三行是一组）、选关、开始。
+        stack = [(title, 0, "title"), (sub, 12, "sub"), (desc, 22, "desc")]
+        if best is not None:
+            stack.append((best, 16, "best"))
+        for i, s in enumerate(ctrl):
+            stack.append((s, 26 if i == 0 else 6, "ctrl"))
+
+        body_h = sum(s.get_height() + g for s, g, _k in stack)
+        body_h += (30 if best is not None else 34) + sel_h    # 选关行前的留白
+        body_h += 26 + go.get_height()                        # 回车提示
+        top = (H - body_h) // 2 - 8
+
+        # ============ 3. 卡片 ============
+        # 文字直接压在地图剪影上时，墙块和字的竖笔画会互相干扰 —— 不是读不出，
+        # 是"看起来没做完"。一层薄底板把这一列字收成一个东西，
+        # 顺带把"这里有内容"和"背景只是背景"分清楚。
+        max_w = max([s.get_width() for s, _g, _k in stack]
+                    + [sel_w, go.get_width()])
+        pad_x, pad_y = 62, 38
+        panel = pygame.Rect(0, 0, min(W - 24, max_w + pad_x * 2),
+                            body_h + pad_y * 2)
+        panel.midtop = (W // 2, top - pad_y)
+        plate = pygame.Surface(panel.size, pygame.SRCALPHA)
+        # 半透明底板在这套配色里等于没有：卡片和压暗后的地图是同一个黑，
+        # 边缘分不出来，字就又变成"浮在空中"。做到接近不透明之后，
+        # 卡片才真的像一张盖在地图上的纸 —— 地图留在四周，不进正文。
+        pygame.draw.rect(plate, (11, 14, 19, 240), plate.get_rect(),
+                         border_radius=8)
+        screen.blit(plate, panel.topleft)
+        pygame.draw.rect(screen, (62, 71, 86), panel, 1, border_radius=8)
+
+        y = top
+        for surf, g, name in stack:
+            y += g
+            blit(surf, (W // 2, y + surf.get_height() // 2), name)
+            y += surf.get_height()
+
+        # ---- 关卡选择 ----
+        y += 30 if best is not None else 34
+        cy = y + sel_h // 2
+        # 左右各一个箭头图形，比"← →"两个字更像可以按的东西
+        x = (W - sel_w) // 2
         self._arrows = []
         if n > 1:
             for sign in (-1, 1):
-                ax = x if sign < 0 else x + total - arrow_w
+                ax = x if sign < 0 else x + sel_w - arrow_w
                 tip = ax + (6 if sign < 0 else 10)
                 back = ax + (12 if sign < 0 else 4)
                 pygame.draw.polygon(screen, (168, 178, 192), [
@@ -239,17 +280,14 @@ class Menu:
         r2 = s2.get_rect(midleft=(r1.right + gap, cy))
         screen.blit(s2, r2)
         self.rects.append(("sel_status", r2))
+        y += sel_h
 
         # 回车提示随呼吸微亮：菜单里唯一该动的东西
-        pulse = 150 + 90 * (0.5 + 0.5 * math.sin(t * 2.4))
-        go = self.tc.get(("go", self.sel),
-                         f"回车 潜入第 {self.sel + 1} 关", 24, (120, 240, 190),
-                         bold=True).copy()
-        go.set_alpha(int(pulse))
-        blit(go, (W // 2, H // 2 + 158), "go")
+        y += 26
+        blit(go, (W // 2, y + go.get_height() // 2), "go")
 
-        # 跳关时补一句"只记本关"：中间那行已经写了"本关最佳 X 分"，
-        # 不说清楚范围的话，玩家会以为这条成绩进了总榜（实际不会）。
+        # 底栏：音效开关、语言，以及跳关时的成绩范围说明。
+        # 它固定在屏幕底部而不是跟着卡片走 —— 那是"设置"，不是"内容"。
         blit(self.tc.get("mute", self.foot_text(muted), 15, _FAINT),
              (W // 2, H - 40), "mute")
 

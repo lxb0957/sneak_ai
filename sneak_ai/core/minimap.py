@@ -213,6 +213,12 @@ class FullMap:
         name = world.level_name or ""
         title = f"第{world.level_index + 1}关｜{name}"
         t_surf = render(title, 22, (232, 236, 244), bold=True)
-        screen.blit(t_surf, ((W - t_surf.get_width()) // 2, box.y - 58))
         hint = render("TAB 关闭  ·  地图不含敌人位置", 17, (144, 152, 166))
-        screen.blit(hint, ((W - hint.get_width()) // 2, box.y - 28))
+        # 从面板上沿往回量，不写死 y：原来标题固定在 box.y-58、说明在 -28，
+        # 而 17px 的说明有 23 像素高 —— 底边正好压进面板 13 像素，
+        # 说明那行看起来像挂在图上沿。而且笔记本降到 1024x768 时
+        # 面板更靠上，同样的偏移会把两行一起顶出屏幕。
+        hint_y = box.y - 18 - 14 - hint.get_height()
+        title_y = hint_y - 6 - t_surf.get_height()
+        screen.blit(t_surf, ((W - t_surf.get_width()) // 2, title_y))
+        screen.blit(hint, ((W - hint.get_width()) // 2, hint_y))

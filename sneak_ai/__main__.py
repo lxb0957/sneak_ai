@@ -850,10 +850,22 @@ class Game:
         # 黑灯压在所有角色之上、UI 之下：这是"光照"，不是"界面"
         self.px.draw_blackout(screen, self.cam, self.world, self.player)
         self.px.draw_vignette(screen, self._danger_level())
-        self.minimap.draw(screen, self.world, self.cam, self._pulse())
-        self.hud.draw_threat_markers(screen, self.cam, self.world, self._time_accum)
-        self.hud.draw(screen, self.world, self.player, self._time_accum, dt,
-                      self.sfx.muted)
+
+        # 结算 / 过场时把游戏内 HUD 整层收起来。
+        # 原来它一直画着：结算卡片浮在画面上，左上角还杵着"在岗 17/17"、
+        # 底栏还亮着体力条、右上角还挂着没用的地图 —— 玩家不知道该看哪边。
+        # 这里只是不画，`hud` 自身的状态（缓存、提示计时）不受影响，
+        # 下一关开始时照常恢复。
+        # 摊开地图也算"覆盖层"：它自己的标题写着第几关、图上有目标点，
+        # 左上角再留一块"在岗 17/17"只是重复信息，还压在地图边缘。
+        overlay_screen = (self._next_timer > 0 or self.show_map
+                          or self.world.state in (C.STATE_VICTORY, C.STATE_DEFEAT))
+        if not overlay_screen:
+            self.minimap.draw(screen, self.world, self.cam, self._pulse())
+            self.hud.draw_threat_markers(screen, self.cam, self.world,
+                                         self._time_accum)
+            self.hud.draw(screen, self.world, self.player, self._time_accum, dt,
+                          self.sfx.muted)
 
         # 全图盖在 HUD 之上、结算页之下：它是"摊开地图看一眼"，不是游戏状态
         if self.show_map and self.world.state not in (C.STATE_VICTORY, C.STATE_DEFEAT):
@@ -893,33 +905,41 @@ class Game:
         screen.blit(self._clear_veil, (0, 0))
 
         lv = L.LEVELS[self.level_index]
-        cx, cy = C.WINDOW_W // 2, C.WINDOW_H // 2
-        title = self.hud.tc.get("lv_done", f"第 {lv.idx + 1} 关完成",
-                                46, (120, 240, 190), bold=True)
-        screen.blit(title, title.get_rect(center=(cx, cy - 54)))
+        cx = C.WINDOW_W // 2
 
+        # 先量后画：原来这里是 cy-54 / cy+6 / cy+42 / cy+84 一路钉死，
+        # 块与块的间距实际是 12 / 8 / 20 三个不同的数 —— 单看每行都对，
+        # 连起来读就是"上一行贴得太近、下一行又空了一截"。
+        # 现在按信息分组给间距（同组内小、跨组大），整块居中。
+        blocks = [(self.hud.tc.get("lv_done", f"第 {lv.idx + 1} 关完成",
+                                   46, (120, 240, 190), bold=True), 0)]
         if self.level_index + 1 < len(L.LEVELS):
             nxt = L.LEVELS[self.level_index + 1]
-            sub = self.hud.tc.get("lv_next", f"下一关 · {nxt.name}",
-                                  26, C.COL_TEXT, bold=True)
-            screen.blit(sub, sub.get_rect(center=(cx, cy + 6)))
-            note = self.hud.tc.get("lv_note", nxt.subtitle, 17, C.COL_TEXT_DIM)
-            screen.blit(note, note.get_rect(center=(cx, cy + 42)))
+            blocks.append((self.hud.tc.get("lv_next", f"下一关 · {nxt.name}",
+                                           26, C.COL_TEXT, bold=True), 20))
+            blocks.append((self.hud.tc.get("lv_note", nxt.subtitle, 17,
+                                           C.COL_TEXT_DIM), 8))
 
         line = (f"累计用时 {self.world.elapsed:.1f} 秒    "
                 f"被发现 {self.world.spotted} 次    "
                 f"弹药 {self.player.ammo} · 石子 {self.player.stones}")
-        tail = self.hud.tc.get("lv_time", line, 17, (255, 215, 140))
-        screen.blit(tail, tail.get_rect(center=(cx, cy + 84)))
-
+        # "这一关的战绩"和"下一关是什么"是两件事，中间留一条大缝
+        blocks.append((self.hud.tc.get("lv_time", line, 17, (255, 215, 140)),
+                       26))
         # 破了本关最佳才多这一行。卡片的设计是"不报分数、只报进度"，
         # 所以这里只给纪录本身，不像结算页那样铺开风格分明细 ——
         # 一行"你刚才那一下是新纪录"是反馈，一整页账是打断。
         if self.new_level_record:
-            rec = self.hud.tc.get("lv_newrec",
-                                  f"本关新纪录 · {self.world.score()} 分",
-                                  17, (120, 240, 190), bold=True)
-            screen.blit(rec, rec.get_rect(center=(cx, cy + 112)))
+            blocks.append((self.hud.tc.get("lv_newrec",
+                                           f"本关新纪录 · {self.world.score()} 分",
+                                           17, (120, 240, 190), bold=True), 10))
+
+        total = sum(sf.get_height() + gap for sf, gap in blocks)
+        y = C.WINDOW_H // 2 - total // 2
+        for surf, gap in blocks:
+            y += gap
+            screen.blit(surf, surf.get_rect(center=(cx, y + surf.get_height() // 2)))
+            y += surf.get_height()
 
     def _pulse(self) -> float:
         return 0.5 + 0.5 * math.sin(self._time_accum * 2.5)
